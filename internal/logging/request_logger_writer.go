@@ -98,14 +98,25 @@ func (l *FileRequestLogger) LogRequestInput(input NonStreamingLogInput) error {
 		return nil
 	}
 
+	format := requestLogFormatFromSources(input.APIRequestSource, input.APIResponseSource, input.WebsocketTimelineSource, input.APIWebsocketTimelineSource)
+	if format == "" {
+		format = l.currentFormat()
+	}
+
 	if l.homeEnabled && l.enabled {
-		responseToWrite, decompressErr := l.decompressResponse(input.ResponseHeaders, input.Response)
+		var responseToWrite []byte
+		var decompressErr error
+		if format == "json" {
+			responseToWrite, decompressErr = l.decompressResponseWithLimit(input.ResponseHeaders, input.Response, maxJSONFileBackedSectionBytes)
+		} else {
+			responseToWrite, decompressErr = l.decompressResponse(input.ResponseHeaders, input.Response)
+		}
 		if decompressErr != nil {
 			responseToWrite = input.Response
 		}
 
 		var buf bytes.Buffer
-		writeErr := l.writeNonStreamingLogInput(&buf, input, "", responseToWrite, decompressErr)
+		writeErr := l.writeNonStreamingLogInput(&buf, input, "", false, responseToWrite, decompressErr)
 		if writeErr != nil {
 			return fmt.Errorf("failed to build request log content: %w", writeErr)
 		}
@@ -124,9 +135,10 @@ func (l *FileRequestLogger) LogRequestInput(input NonStreamingLogInput) error {
 	}
 
 	requestBodyPath := ""
+	requestBodyTruncated := false
 	if input.RequestBodyWriter == nil && len(input.RequestBody) > 0 {
 		var errTemp error
-		requestBodyPath, errTemp = l.writeRequestBodyTempFile(input.RequestBody)
+		requestBodyPath, requestBodyTruncated, errTemp = l.writeRequestBodyTempFile(input.RequestBody, format)
 		if errTemp != nil {
 			log.WithError(errTemp).Warn("failed to create request body temp file, falling back to direct write")
 		}
@@ -139,7 +151,13 @@ func (l *FileRequestLogger) LogRequestInput(input NonStreamingLogInput) error {
 		}
 	}
 
-	responseToWrite, decompressErr := l.decompressResponse(input.ResponseHeaders, input.Response)
+	var responseToWrite []byte
+	var decompressErr error
+	if format == "json" {
+		responseToWrite, decompressErr = l.decompressResponseWithLimit(input.ResponseHeaders, input.Response, maxJSONFileBackedSectionBytes)
+	} else {
+		responseToWrite, decompressErr = l.decompressResponse(input.ResponseHeaders, input.Response)
+	}
 	if decompressErr != nil {
 		// If decompression fails, continue with original response and annotate the log output.
 		responseToWrite = input.Response
@@ -150,7 +168,7 @@ func (l *FileRequestLogger) LogRequestInput(input NonStreamingLogInput) error {
 		return fmt.Errorf("failed to create log file: %w", errOpen)
 	}
 
-	writeErr := l.writeNonStreamingLogInput(logFile, input, requestBodyPath, responseToWrite, decompressErr)
+	writeErr := l.writeNonStreamingLogInput(logFile, input, requestBodyPath, requestBodyTruncated, responseToWrite, decompressErr)
 	if errClose := logFile.Close(); errClose != nil {
 		log.WithError(errClose).Warn("failed to close request log file")
 		if writeErr == nil {
@@ -183,6 +201,12 @@ func (l *FileRequestLogger) LogRequestInput(input NonStreamingLogInput) error {
 //   - StreamingLogWriter: A writer for streaming response chunks
 //   - error: An error if logging initialization fails, nil otherwise
 func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[string][]string, body []byte, requestID string) (StreamingLogWriter, error) {
+	return l.LogStreamingRequestWithFormat(url, method, headers, body, requestID, l.currentFormat())
+}
+
+// LogStreamingRequestWithFormat starts streaming logging with a per-request format snapshot.
+func (l *FileRequestLogger) LogStreamingRequestWithFormat(url, method string, headers map[string][]string, body []byte, requestID, format string) (StreamingLogWriter, error) {
+	format = normalizeRequestLogFormat(format)
 	if !l.enabled {
 		return &NoOpStreamingLogWriter{}, nil
 	}
@@ -192,7 +216,7 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 		if client == nil || !client.HeartbeatOK() {
 			return &NoOpStreamingLogWriter{}, nil
 		}
-		return newHomeStreamingLogWriter(url, method, headers, body, requestID), nil
+		return newHomeStreamingLogWriter(url, method, headers, body, requestID, format), nil
 	}
 
 	// Ensure logs directory exists
@@ -210,7 +234,7 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 		requestHeaders[key] = headerValues
 	}
 
-	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
+	requestBodyPath, requestBodyTruncated, errTemp := l.writeRequestBodyTempFile(body, format)
 	if errTemp != nil {
 		return nil, fmt.Errorf("failed to create request body temp file: %w", errTemp)
 	}
@@ -224,18 +248,20 @@ func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[
 
 	// Create streaming writer
 	writer := &FileStreamingLogWriter{
-		logsDir:          l.logsDir,
-		logFilename:      filename,
-		url:              url,
-		method:           method,
-		timestamp:        time.Now(),
-		requestHeaders:   requestHeaders,
-		requestBodyPath:  requestBodyPath,
-		responseBodyPath: responseBodyPath,
-		responseBodyFile: responseBodyFile,
-		chunkChan:        make(chan []byte, 100), // Buffered channel for async writes
-		closeChan:        make(chan struct{}),
-		errorChan:        make(chan error, 1),
+		logsDir:              l.logsDir,
+		logFilename:          filename,
+		url:                  url,
+		method:               method,
+		timestamp:            time.Now(),
+		requestHeaders:       requestHeaders,
+		requestBodyPath:      requestBodyPath,
+		requestBodyTruncated: requestBodyTruncated,
+		responseBodyPath:     responseBodyPath,
+		responseBodyFile:     responseBodyFile,
+		chunkChan:            make(chan []byte, 100), // Buffered channel for async writes
+		closeChan:            make(chan struct{}),
+		errorChan:            make(chan error, 1),
+		format:               format,
 	}
 
 	// Start async writer goroutine
@@ -430,21 +456,25 @@ func (l *FileRequestLogger) cleanupOldErrorLogs() error {
 	return nil
 }
 
-func (l *FileRequestLogger) writeRequestBodyTempFile(body []byte) (string, error) {
+func (l *FileRequestLogger) writeRequestBodyTempFile(body []byte, format string) (string, bool, error) {
 	tmpFile, errCreate := os.CreateTemp(l.logsDir, "request-body-*.tmp")
 	if errCreate != nil {
-		return "", errCreate
+		return "", false, errCreate
 	}
 	tmpPath := tmpFile.Name()
+	truncated := normalizeRequestLogFormat(format) == "json" && len(body) > maxJSONFileBackedSectionBytes
+	if truncated {
+		body = body[:maxJSONFileBackedSectionBytes]
+	}
 
 	if _, errCopy := io.Copy(tmpFile, bytes.NewReader(body)); errCopy != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpPath)
-		return "", errCopy
+		return "", false, errCopy
 	}
 	if errClose := tmpFile.Close(); errClose != nil {
 		_ = os.Remove(tmpPath)
-		return "", errClose
+		return "", false, errClose
 	}
-	return tmpPath, nil
+	return tmpPath, truncated, nil
 }
