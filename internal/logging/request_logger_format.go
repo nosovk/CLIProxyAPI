@@ -70,7 +70,6 @@ func (l *FileRequestLogger) writeNonStreamingLogInput(
 	response []byte,
 	decompressErr error,
 ) error {
-	apiResponseErrors, diagnostics := splitResponseDiagnostics(input.APIResponseErrors)
 	requestTimestamp := input.RequestTimestamp
 	if requestTimestamp.IsZero() {
 		requestTimestamp = time.Now()
@@ -101,8 +100,9 @@ func (l *FileRequestLogger) writeNonStreamingLogInput(
 			apiRequest = append(append([]byte(nil), apiRequest...), rendered...)
 			apiRequestTruncated = truncated
 		}
-		return writeJSONLog(w, input.URL, input.Method, input.RequestHeaders, requestBody, requestBodyPath, requestBodyTruncated, input.StatusCode, input.ResponseHeaders, response, "", false, decompressErr, apiRequest, input.APIRequestSource, apiRequestTruncated, input.APIResponse, input.APIResponseSource, apiResponseErrors, input.WebsocketTimeline, input.WebsocketTimelineSource, input.APIWebsocketTimeline, input.APIWebsocketTimelineSource, requestTimestamp, input.APIResponseTimestamp, downstreamTransport, upstreamTransport)
+		return writeJSONLog(w, input.URL, input.Method, input.RequestHeaders, requestBody, requestBodyPath, requestBodyTruncated, input.StatusCode, input.ResponseHeaders, response, "", false, decompressErr, apiRequest, input.APIRequestSource, apiRequestTruncated, input.APIResponse, input.APIResponseSource, input.APIResponseErrors, input.WebsocketTimeline, input.WebsocketTimelineSource, input.APIWebsocketTimeline, input.APIWebsocketTimelineSource, requestTimestamp, input.APIResponseTimestamp, downstreamTransport, upstreamTransport)
 	}
+	apiResponseErrors, diagnostics := splitResponseDiagnostics(input.APIResponseErrors)
 	if errWrite := writeRequestInfoWithBodyWriter(w, input.URL, input.Method, input.RequestHeaders, input.RequestBody, requestBodyPath, input.RequestBodyWriter, requestTimestamp, downstreamTransport, upstreamTransport, !isWebsocketTranscript); errWrite != nil {
 		return errWrite
 	}
