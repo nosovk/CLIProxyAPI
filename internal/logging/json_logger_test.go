@@ -1073,8 +1073,7 @@ func readOnlyLogFile(t *testing.T, dir string) []byte {
 }
 
 func TestJSONRequestLoggingRendersDeferredWritersWithinLimit(t *testing.T) {
-	logger := NewFileRequestLogger(true, t.TempDir(), "", 0)
-	logger.SetRequestLogFormat("json")
+	logger := NewFileRequestLoggerWithFormat(true, t.TempDir(), "", 0, "json")
 	var out bytes.Buffer
 	oversized := bytes.Repeat([]byte("a"), maxJSONFileBackedSectionBytes+1)
 	input := NonStreamingLogInput{
