@@ -206,11 +206,6 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 	}
 }
 
-// shouldRecordCanceledUpstreamError reports whether an upstream error should
-// still be recorded when the request context was canceled while the executor
-// was returning: errors carrying RetryAfter, terminal TOS_VIOLATION responses,
-// and terminal revoked/invalid OAuth grant errors. Plain client cancellations
-// without these markers return false.
 func isCanceledTerminalGrantError(err error) bool {
 	if err == nil || codex.IsRefreshPreSendError(err) {
 		return false
@@ -259,6 +254,9 @@ func isConfirmedCanceledTerminalCredentialError(provider string, err error) bool
 		isCanceledTerminalGrantError(err)
 }
 
+// shouldRecordCanceledUpstreamError preserves confirmed upstream failures after
+// cancellation: cooldowns, terminal credential errors, and transport failures
+// with an upstream HTTP status. Plain client cancellations are not recorded.
 func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
@@ -267,6 +265,10 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 		return true
 	}
 	if statusCodeFromError(err) == http.StatusTooManyRequests && isCredentialScopedError(err) {
+		return true
+	}
+	rerr := resultErrorFromError(err)
+	if isTransientTransportResultError(rerr) && statusCodeFromResult(rerr) != 0 {
 		return true
 	}
 	return isConfirmedCanceledTerminalCredentialError(provider, err)
