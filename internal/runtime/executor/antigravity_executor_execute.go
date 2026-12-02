@@ -313,6 +313,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 
 	isNativePassthrough := helps.IsAntigravityNativeContinuationPassthrough(responseFormat)
 	reqCtx := withAntigravityRequestOptions(ctx, opts, req)
+	tiered := newAntigravityTieredAttempt(prepared, doc)
 	built, errReq := e.buildRequestForModelDocRouted(reqCtx, auth, prepared.token, selection.AntigravityModelSelection, doc, false, opts.Alt, baseURL, !isNativePassthrough, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
 	if errReq != nil {
 		err = errReq
@@ -425,6 +426,8 @@ unaryLegLoop:
 				return resp, err
 			}
 
+			tiered.observeStatus(ctx, auth, httpResp.StatusCode)
+
 			var (
 				errRead       error
 				bodyTruncated bool
@@ -529,6 +532,29 @@ unaryLegLoop:
 						attempt = -1
 						continue unaryAttemptLoop
 					}
+				}
+				if e.shouldSwitchToTieredFallback(ctx, auth, tiered, isContinuationLeg || isContinuationReq, httpResp.StatusCode, bodyBytes) {
+					var errTiered error
+					ctx, reqCtx, built, selection, errTiered = e.switchToTieredFallback(ctx, auth, prepared, tiered, selection, baseModel, "generate", false, !isNativePassthrough, baseURL, req, opts, reporter, bodyBytes, httpResp.Header)
+					if errTiered != nil {
+						err = errTiered
+						return resp, err
+					}
+					httpReq = built.httpReq
+					requestPayload = built.payload
+					currentLegPayload = requestPayload
+					canonicalTranslated = built.canonicalPayload()
+					translated = canonicalTranslated
+					leg1BaseDoc = nil
+					if len(built.unfinalizedBase) > 0 {
+						leg1BaseDoc = ojson.NewDoc(built.unfinalizedBase)
+					}
+					usingAICode = built.usingAICode
+					aicodeFallbackUsed = false
+					retried401 = false
+					reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+					attempt = -1
+					continue unaryAttemptLoop
 				}
 				if httpResp.StatusCode == http.StatusUnauthorized && e.shouldAttemptAntigravity401RefreshRetry(ctx, auth, httpResp.Header.Get("Content-Type"), bodyBytes, bodyTruncated) {
 					rejectedToken := antigravityBearerTokenFromRequest(attemptReq)
@@ -723,6 +749,7 @@ unaryLegLoop:
 			}
 		}
 		helps.ObserveAntigravitySafetySignals(antigravityAuthID(auth), bodyBytes)
+		bodyBytes = antigravityNormalizeResponseModelVersion(bodyBytes, baseModel, selection.ID)
 		reporter.ObserveResponseModel(bodyBytes)
 		legContTok, legSawCont := helps.ExtractAntigravityContinuationToken(bodyBytes)
 		if legSawCont && legContTok == "" {
@@ -1051,6 +1078,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	}
 	isNativePassthrough := helps.IsAntigravityNativeContinuationPassthrough(responseFormat)
 	reqCtx := withAntigravityRequestOptions(ctx, opts, req)
+	tiered := newAntigravityTieredAttempt(prepared, doc)
 	built, errReq := e.buildRequestForModelDocRouted(reqCtx, auth, prepared.token, selection.AntigravityModelSelection, doc, true, opts.Alt, baseURL, !isNativePassthrough, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
 	if errReq != nil {
 		err = errReq
@@ -1189,6 +1217,7 @@ claudeLegLoop:
 				err = errDo
 				return resp, err
 			}
+			tiered.observeStatus(ctx, auth, httpResp.StatusCode)
 			if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 				bodyBytes, bodyTruncated, errRead := readAntigravityErrorResponseBody(httpResp)
 				if errRead == nil {
@@ -1279,6 +1308,26 @@ claudeLegLoop:
 						attempt = -1
 						continue claudeAttemptLoop
 					}
+				}
+				if e.shouldSwitchToTieredFallback(ctx, auth, tiered, isContinuationLeg || isContinuationReq, httpResp.StatusCode, bodyBytes) {
+					var errTiered error
+					ctx, reqCtx, built, selection, errTiered = e.switchToTieredFallback(ctx, auth, prepared, tiered, selection, baseModel, "generate", true, !isNativePassthrough, baseURL, req, opts, reporter, bodyBytes, httpResp.Header)
+					if errTiered != nil {
+						err = errTiered
+						return resp, err
+					}
+					httpReq = built.httpReq
+					requestPayload = built.payload
+					currentLegPayload = requestPayload
+					canonicalTranslated = built.canonicalPayload()
+					translated = canonicalTranslated
+					leg1BaseDoc = ojson.NewDoc(built.unfinalizedBase)
+					usingAICode = built.usingAICode
+					aicodeFallbackUsed = false
+					legRetried401 = false
+					reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+					attempt = -1
+					continue claudeAttemptLoop
 				}
 				if httpResp.StatusCode == http.StatusUnauthorized && e.shouldAttemptAntigravity401RefreshRetry(ctx, auth, httpResp.Header.Get("Content-Type"), bodyBytes, bodyTruncated) {
 					rejectedToken := antigravityBearerTokenFromRequest(attemptReq)
@@ -1474,6 +1523,7 @@ claudeLegLoop:
 						payload = helps.FromAICodeGenerateContentPayload(payload)
 					}
 					helps.ObserveAntigravitySafetySignals(antigravityAuthID(auth), payload)
+					payload = antigravityNormalizeResponseModelVersion(payload, baseModel, selection.ID)
 					legLastPayload = bytes.Clone(payload)
 					lastValidPayload = legLastPayload
 					if lastOKHeaders == nil || len(legRawPayloads) == 0 {
@@ -1603,7 +1653,7 @@ claudeLegLoop:
 		reporter.PublishFailure(ctx, err)
 		return cliproxyexecutor.Response{}, err
 	}
-	aggregatedPayload := e.convertStreamChunksToNonStream(rawPayloads)
+	aggregatedPayload := antigravityNormalizeResponseModelVersion(e.convertStreamChunksToNonStream(rawPayloads), baseModel, selection.ID)
 	if usedMultipleLegs && len(accumulatedUsage) > 0 {
 		aggregatedPayload = helps.InjectAntigravityUsageMetadata(aggregatedPayload, accumulatedUsage)
 	}
