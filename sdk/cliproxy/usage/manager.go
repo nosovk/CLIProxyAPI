@@ -655,6 +655,8 @@ type Manager struct {
 	cancel     context.CancelFunc
 	done       chan struct{}
 	doneClosed bool
+	// dispatching counts records taken off the queue that plugins are still handling.
+	dispatching int
 
 	queueSink Plugin
 	pluginsMu sync.RWMutex
@@ -747,14 +749,14 @@ func (m *Manager) Done() <-chan struct{} {
 	return done
 }
 
-// Pending returns the number of records waiting for dispatch.
+// Pending returns the number of records waiting for dispatch or being handled by plugins.
 func (m *Manager) Pending() int {
 	if m == nil {
 		return 0
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.queue)
+	return len(m.queue) + m.dispatching
 }
 
 // Register appends a plugin to the delivery list.
@@ -894,8 +896,12 @@ func (m *Manager) run(ctx context.Context) {
 		item := m.queue[0]
 		m.queue[0] = queueItem{}
 		m.queue = m.queue[1:]
+		m.dispatching++
 		m.mu.Unlock()
 		m.dispatch(item)
+		m.mu.Lock()
+		m.dispatching--
+		m.mu.Unlock()
 	}
 }
 
