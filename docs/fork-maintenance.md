@@ -41,6 +41,32 @@ credential-scoped task. The sync updates the obsolete test expectations and
 synchronization and adds the missing scanner guards; existing Imagen protocol
 tests exercise both credential paths.
 
+The 2026-12-02 sync rebases onto `22bc4bb7a685aedcc789d61fb8f6c08c5396fbc8`
+(`dev`), 67 commits after the previous base. The pre-sync head
+`1ab961e867b2f4e6647fc9d45ea9cdbc5f9ecf61` is preserved as
+`archive/fork-before-sync-2026-12-02`. Upstream rewrote the Antigravity executors
+around continuation legs, AICode routing and same-credential retry loops, so
+tiered fallback no longer wraps the HTTP call. `newAntigravityTieredAttempt`
+snapshots the request document before the build, and each of the three attempt
+loops (`Execute`, `executeClaudeNonStream`, the pre-stream loop of
+`ExecuteStream`) calls `switchToTieredFallback` on a first-leg HTTP 429 and
+restarts with the rebuilt request, the same way upstream restarts after its own
+endpoint fallback. A 429 owned by a request-scoped stop rule or a terminal policy
+error is not replayed on the tiered model, and neither is a request that carries
+a continuation token. `observeStatus` records the redirect
+after the tiered model answers 2xx and evicts a cached redirect on its 429.
+
+`fix(translator): share Antigravity wire normalization without Gemini imports`
+is dropped, together with the `v7` to `v8` correction in
+`internal/translator/interactions/import_boundary_test.go`. Upstream's test still
+matches the stale `v7` import path and upstream now imports the Antigravity Gemini
+translator from both Interactions request and response code, so enforcing that
+boundary would mean carrying a growing refactor that no fork behavior needs.
+
+`go vet ./...` failed on this base because upstream's
+`antigravity_failover_e2e_test.go` copied an `atomic.Bool` into `_`. The sync takes
+its address instead; drop that line once upstream fixes it.
+
 The previous full standalone fork stack is preserved on remote `fork` as
 `backup/standalone-fork-635ac08-2026-11-16`
 (`635ac082d933c0cc1f421816dafbf9bfc89e33ff`), and the earlier 27-commit stack
@@ -55,7 +81,8 @@ remains preserved as `archive/fork-before-maintenance-2026-11-14`
 | `fix(compat): preserve websocket interrupts and align upstream contracts` | Websocket `responsesLocalInterrupt` `responseID` tracking and nil guard (`openai_responses_websocket_input.go`, `openai_responses_websocket_forward.go`); Codex model catalog `multi_agent_version` cleanup when opt-in is false (`internal/client/codex/models/models.go` + `server_multi_agent_config_test.go` / `codex_client_models_test.go`, keeping `models_test.go` identical to `f2efe2c41`); v8 translator import boundary, plugin host isolation/cooldown-floor tests, and reviewed kvstore no-copy rationale. | OpenAI websocket/model tests, `internal/api` multi-agent reload tests, pluginhost, util and translator tests. Re-check each hunk on every sync and drop it when upstream covers its regression. |
 | `ci: automate minimal Home-worker fork sync and zero-Python checks` | Fork-only workflows (`.github/workflows/fork-sync-build.yml`, `.github/workflows/fork-checks.yml`), pure-shell scripts under `scripts/fork-ci/` (zero Python: `bump-image.sh` and `test_contracts.sh`), uncached minimal-invariant checks in `test.sh`, and removal of upstream PR contribution guards (`agents-md-guard.yml`, `pr-path-guard.yml`). | Offline CI contracts (`bash scripts/fork-ci/test_contracts.sh`), `shellcheck`, `actionlint`. Retain while this fork publishes its own image; restore upstream guards if changing to an upstream PR branch. |
 | `fix(openai): preserve terminal websocket frames during cleanup` | Handler cleanup uses the websocket writer's close ownership so it cannot truncate an in-flight disconnect frame. | `TestResponsesWebsocketCleanupPreservesPendingDisconnectFrame` runs uncached in fork CI. Remove when upstream preserves terminal JSON and transport close frames during concurrent cleanup. |
-| `feat(antigravity): add tiered fallback routing` | Credential-scoped temporary redirects after HTTP 429, capability and target-admission checks, Home KV persistence, response model normalization, and final payload rules on every attempt. | `antigravity_tiered_fallback_test.go`, especially `TestAntigravityTieredFallbackThinkingSelectionAndFinalPayloadRules`; retain until upstream provides equivalent fallback behavior. |
+| `feat(antigravity): add tiered fallback routing` | Credential-scoped temporary redirects after HTTP 429, capability and target-admission checks, Home KV persistence, response model normalization, and final payload rules on every attempt. The switch lives in the three attempt loops next to upstream's endpoint fallback; a stop-rule or terminal-policy 429 is never replayed. | `antigravity_tiered_fallback_test.go`, especially `TestAntigravityTieredFallbackThinkingSelectionAndFinalPayloadRules`, `TestAntigravityTieredFallbackSkipsRequestScopedStop` and `TestAntigravityTieredAttemptObserveStatus`; retain until upstream provides equivalent fallback behavior. |
+| `feat(server): drain in-flight requests before stopping` | On SIGINT/SIGTERM `/healthz` reports 503, requests are served for `CLIPROXY_DRAIN_DELAY`, the listener closes and in-flight requests get `CLIPROXY_DRAIN_TIMEOUT` (or `server.shutdown-timeout`). The drain waits for usage that is queued, being dispatched to plugins, or being forwarded to Home, and `Stop` does not wait a second time. Production rolling updates depend on it. | `internal/api/server_drain_test.go`, `internal/cmd/drain_settings_test.go`, `TestPendingUsageDeliveriesCountsQueuedAndForwardedPayloads`, `TestManagerPendingCountsRecordBeingDispatched`. Remove when router-for-me/CLIProxyAPI#8655 is merged upstream. |
 
 ### Retired standalone commits
 

@@ -621,3 +621,110 @@ func TestAntigravityTieredFallbackThinkingSelectionAndFinalPayloadRules(t *testi
 		})
 	}
 }
+
+func TestAntigravityTieredFallbackSkipsRequestScopedStop(t *testing.T) {
+	resetAntigravityTieredFallbackCacheForTest()
+	t.Cleanup(resetAntigravityTieredFallbackCacheForTest)
+
+	var (
+		mu         sync.Mutex
+		seenModels []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		seenModels = append(seenModels, ojson.GetBytesNoCopy(body, "model").String())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"code":429,"message":"prompt fingerprint rejected","status":"RESOURCE_EXHAUSTED"}}`)
+	}))
+	defer server.Close()
+
+	exec := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
+	auth := newTestAntigravityAuth("auth-stop-rule", server.URL)
+	auth.Metadata["request_scoped_errors"] = []config.RequestScopedErrorRule{{
+		Status: http.StatusTooManyRequests,
+		Match:  []string{"prompt fingerprint rejected"},
+		Action: cliproxyauth.RequestScopedActionStop,
+	}}
+
+	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-3.8-flash-high",
+		Payload: []byte(`{"model":"gemini-3.8-flash-high","messages":[{"role":"user","content":"hello"}]}`),
+	}, cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAI,
+		ResponseFormat: sdktranslator.FormatOpenAI,
+	})
+	if err == nil {
+		t.Fatal("Execute() error = nil, want the stop-rule 429")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenModels) != 1 || seenModels[0] != "gemini-3.8-flash-high" {
+		t.Fatalf("models = %v, want only the base model: a stopped request must not be replayed on the tiered model", seenModels)
+	}
+}
+
+func TestAntigravityTieredAttemptObserveStatus(t *testing.T) {
+	resetAntigravityTieredFallbackCacheForTest()
+	t.Cleanup(resetAntigravityTieredFallbackCacheForTest)
+
+	const baseModel, tieredModel = "gemini-3.8-flash-high", "gemini-3.8-flash-tiered"
+	ctx := context.Background()
+	auth := newTestAntigravityAuth("auth-observe-status", "http://127.0.0.1:1")
+	redirected := func() bool {
+		return antigravityShouldUseTieredImmediately(ctx, auth, baseModel, time.Now())
+	}
+
+	switched := &antigravityTieredAttempt{baseModel: baseModel, tieredModel: tieredModel, effectiveTTL: time.Minute, switched: true}
+	switched.observeStatus(ctx, auth, http.StatusServiceUnavailable)
+	if redirected() {
+		t.Fatal("redirect recorded before the tiered model answered 2xx")
+	}
+	switched.observeStatus(ctx, auth, http.StatusOK)
+	if !redirected() {
+		t.Fatal("redirect not recorded after the tiered model answered 2xx")
+	}
+
+	cached := &antigravityTieredAttempt{baseModel: baseModel, tieredModel: tieredModel, onTiered: true}
+	cached.observeStatus(ctx, auth, http.StatusOK)
+	if !redirected() {
+		t.Fatal("a 2xx on the cached redirect must keep it")
+	}
+	cached.observeStatus(ctx, auth, http.StatusTooManyRequests)
+	if redirected() {
+		t.Fatal("a 429 from the tiered model must evict the cached redirect")
+	}
+}
+
+func TestAntigravityTieredFallbackSwitchConditions(t *testing.T) {
+	exec := NewAntigravityExecutor(&config.Config{})
+	ctx := context.Background()
+	auth := newTestAntigravityAuth("auth-switch-conditions", "http://127.0.0.1:1")
+	body := []byte(`{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}`)
+	newAttempt := func() *antigravityTieredAttempt {
+		return &antigravityTieredAttempt{baseModel: "gemini-3.8-flash-high", tieredModel: "gemini-3.8-flash-tiered", canSwitch: true}
+	}
+
+	if !exec.shouldSwitchToTieredFallback(ctx, auth, newAttempt(), false, http.StatusTooManyRequests, body) {
+		t.Fatal("a first-leg 429 on the base model must switch")
+	}
+	// A continuation token belongs to the model that issued it.
+	if exec.shouldSwitchToTieredFallback(ctx, auth, newAttempt(), true, http.StatusTooManyRequests, body) {
+		t.Fatal("a continuation must not switch models")
+	}
+	if exec.shouldSwitchToTieredFallback(ctx, auth, newAttempt(), false, http.StatusServiceUnavailable, body) {
+		t.Fatal("only HTTP 429 switches")
+	}
+	switched := newAttempt()
+	switched.switched = true
+	if exec.shouldSwitchToTieredFallback(ctx, auth, switched, false, http.StatusTooManyRequests, body) {
+		t.Fatal("a request switches at most once")
+	}
+	cached := newAttempt()
+	cached.canSwitch, cached.onTiered = false, true
+	if exec.shouldSwitchToTieredFallback(ctx, auth, cached, false, http.StatusTooManyRequests, body) {
+		t.Fatal("a request already on the tiered model has nowhere to switch")
+	}
+}
