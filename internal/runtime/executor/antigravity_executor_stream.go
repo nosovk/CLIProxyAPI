@@ -131,6 +131,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}
 	isNativePassthrough := helps.IsAntigravityNativeContinuationPassthrough(responseFormat)
 	reqCtx := withAntigravityRequestOptions(ctx, opts, req)
+	tiered := newAntigravityTieredAttempt(prepared, doc)
 	built, errReq := e.buildRequestForModelDocRouted(reqCtx, auth, prepared.token, selection.AntigravityModelSelection, doc, true, opts.Alt, baseURL, !isNativePassthrough, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
 	if errReq != nil {
 		err = errReq
@@ -195,6 +196,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			err = errDo
 			return nil, err
 		}
+		tiered.observeStatus(ctx, auth, httpResp.StatusCode)
 		if httpResp.StatusCode < http.StatusOK || httpResp.StatusCode >= http.StatusMultipleChoices {
 			bodyBytes, bodyTruncated, errRead := readAntigravityErrorResponseBody(httpResp)
 			if errRead == nil {
@@ -273,6 +275,25 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					attempt = -1
 					continue
 				}
+			}
+			if e.shouldSwitchToTieredFallback(ctx, auth, tiered, isContinuationReq, httpResp.StatusCode, bodyBytes) {
+				var errTiered error
+				ctx, reqCtx, built, selection, errTiered = e.switchToTieredFallback(ctx, auth, prepared, tiered, selection, baseModel, "generate_stream", true, !isNativePassthrough, baseURL, req, opts, reporter, bodyBytes, httpResp.Header)
+				if errTiered != nil {
+					err = errTiered
+					return nil, err
+				}
+				httpReq = built.httpReq
+				requestPayload = built.payload
+				canonicalTranslated = built.canonicalPayload()
+				translated = canonicalTranslated
+				leg1UnfinalizedBase = built.unfinalizedBase
+				usingAICode = built.usingAICode
+				aicodeFallbackUsed = false
+				retried401 = false
+				reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
+				attempt = -1
+				continue
 			}
 			if httpResp.StatusCode == http.StatusUnauthorized && e.shouldAttemptAntigravity401RefreshRetry(ctx, auth, httpResp.Header.Get("Content-Type"), bodyBytes, bodyTruncated) {
 				rejectedToken := antigravityBearerTokenFromRequest(attemptReq)
@@ -605,6 +626,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				}
 				currentHTTPStatus = nextResp.StatusCode
 				currentPhase = antigravityStreamPhaseAwaitingFrame
+				tiered.observeStatus(ctx, auth, nextResp.StatusCode)
 				if nextResp.StatusCode < http.StatusOK || nextResp.StatusCode >= http.StatusMultipleChoices {
 					canRetryLeg401 := !*auth401Retried && (isContinuationLeg || (!emittedToClient && (zeroOutputGuard == nil || !zeroOutputGuard.Emitted())))
 					bodyBytes, bodyTruncated, errRead := readAntigravityErrorResponseBody(nextResp)
@@ -853,6 +875,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					return true
 				}
 				chunkHasUsage := isKeepalive && antigravityPayloadHasUsageMetadata(p)
+				p = antigravityNormalizeResponseModelVersion(p, baseModel, selection.ID)
 				reporter.ObserveResponseModel(p)
 
 				p = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, p)
@@ -1216,7 +1239,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					if !isNativePassthrough {
 						forwardPayload = helps.StripAntigravityIntermediateContinuationPayload(workingPayload)
 						if isCont && !helps.AntigravityContinuationFrameHasContent(forwardPayload) {
-							reporter.ObserveResponseModel(workingPayload)
+							reporter.ObserveResponseModel(antigravityNormalizeResponseModelVersion(workingPayload, baseModel, selection.ID))
 							continue
 						}
 					}
