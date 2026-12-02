@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,7 +16,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -441,71 +439,111 @@ func (e *AntigravityExecutor) selectAntigravityUpstreamModel(
 	return upstreamModel, tieredModel, tieredCooldownTTL, hasTieredFallback, nil
 }
 
-// doWithTieredFallback builds and executes the Antigravity HTTP request and, when a
-// non-tiered model immediately returns HTTP 429, retries on the tiered model within the
-// same request, persisting the redirect only if the tiered fallback returns 2xx.
-func (e *AntigravityExecutor) doWithTieredFallback(
+// antigravityTieredAttempt tracks the tiered fallback of one upstream request:
+// whether an immediate HTTP 429 on the base model may still switch to the tiered
+// model, and whether the outcome must update the cached redirect.
+type antigravityTieredAttempt struct {
+	baseModel     string
+	tieredModel   string
+	configuredTTL time.Duration
+	effectiveTTL  time.Duration
+	// docSnapshot is the request document before the base-model build mutated it.
+	docSnapshot []byte
+	canSwitch   bool
+	onTiered    bool
+	switched    bool
+	settled     bool
+}
+
+// newAntigravityTieredAttempt must run after every model-independent mutation of
+// doc and immediately before the request is built for the selected model.
+func newAntigravityTieredAttempt(prepared antigravityPreparedRequest, doc *ojson.Doc) *antigravityTieredAttempt {
+	st := &antigravityTieredAttempt{
+		baseModel:     prepared.tieredBaseModel,
+		tieredModel:   prepared.tieredModel,
+		configuredTTL: prepared.tieredCooldownTTL,
+	}
+	if !prepared.hasTieredFallback || st.tieredModel == "" || doc == nil {
+		return st
+	}
+	switch prepared.model.ID {
+	case st.baseModel:
+		st.canSwitch = true
+		st.docSnapshot = bytes.Clone(doc.Bytes())
+	case st.tieredModel:
+		st.onTiered = true
+	}
+	return st
+}
+
+// observeStatus persists the redirect once the tiered model answers 2xx after a
+// switch, and evicts a cached redirect when the tiered model itself returns 429.
+func (st *antigravityTieredAttempt) observeStatus(ctx context.Context, auth *cliproxyauth.Auth, statusCode int) {
+	if st == nil || st.settled {
+		return
+	}
+	switch {
+	case st.switched && statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices:
+		st.settled = true
+		antigravityRecordTieredFallback(ctx, auth, st.baseModel, st.tieredModel, st.effectiveTTL, time.Now())
+	case st.onTiered && statusCode == http.StatusTooManyRequests:
+		st.settled = true
+		antigravityClearTieredFallback(ctx, auth, st.baseModel)
+	}
+}
+
+// shouldSwitchToTieredFallback reports whether a first-leg HTTP 429 on the base
+// model should be retried on the tiered model within the same request. A 429 that
+// a request-scoped stop rule or a terminal policy error owns is never replayed, and
+// neither is a continuation: its token belongs to the model that issued it.
+func (e *AntigravityExecutor) shouldSwitchToTieredFallback(ctx context.Context, auth *cliproxyauth.Auth, st *antigravityTieredAttempt, isContinuation bool, statusCode int, body []byte) bool {
+	if st == nil || !st.canSwitch || st.switched || isContinuation || statusCode != http.StatusTooManyRequests {
+		return false
+	}
+	if e.matchesRequestScopedStopRule(ctx, auth, statusCode, body) {
+		return false
+	}
+	if _, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, body); credentialTerminal || requestTerminal {
+		return false
+	}
+	return true
+}
+
+// switchToTieredFallback rebuilds the request for the tiered model from the
+// pre-build document. It returns the context carrying the tiered payload
+// finalizer, the request-options context derived from it, the rebuilt request and
+// the tiered model selection. The caller restarts its attempt loop with them.
+func (e *AntigravityExecutor) switchToTieredFallback(
 	ctx context.Context,
 	auth *cliproxyauth.Auth,
 	prepared antigravityPreparedRequest,
-	baseURL, traceOp string,
-	stream bool,
+	st *antigravityTieredAttempt,
+	selection helps.AntigravityRequestModel,
+	requestedModel, traceOp string,
+	stream, captureUnfinalizedBase bool,
+	baseURL string,
 	req cliproxyexecutor.Request,
 	opts cliproxyexecutor.Options,
-	doc *ojson.Doc,
-	httpClient *http.Client,
 	reporter *helps.UsageReporter,
-	to sdktranslator.Format,
-) (*http.Response, string, []byte, error) {
-	baseModel, upstreamModel, tieredModel := prepared.tieredBaseModel, prepared.model.ID, prepared.tieredModel
-	hasTieredFallback := prepared.hasTieredFallback
-	var fallbackDocBytes []byte
-	if hasTieredFallback && upstreamModel == baseModel {
-		fallbackDocBytes = bytes.Clone(doc.Bytes())
+	body []byte,
+	headers http.Header,
+) (context.Context, context.Context, antigravityBuiltRequest, helps.AntigravityRequestModel, error) {
+	st.effectiveTTL = antigravityEffectiveTieredFallbackTTL(st.configuredTTL, body, headers)
+	log.Warnf("antigravity executor: auth %s %s model %s returned 429, falling back immediately to tiered model %s (ttl=%s)", antigravityAuthID(auth), traceOp, st.baseModel, st.tieredModel, st.effectiveTTL)
+	if errTarget := cliproxyauth.CheckAntigravityTargetModel(ctx, auth, st.tieredModel, time.Now(), antigravityShouldBypassShortCooldown(ctx, e.cfg)); errTarget != nil {
+		return ctx, nil, antigravityBuiltRequest{}, selection, cliproxyauth.RejectAntigravityTarget(errTarget)
 	}
-	sessionIDs := helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata)
-	httpReq, requestPayload, errReq := e.buildRequestForModelDoc(ctx, auth, prepared.token, prepared.model.AntigravityModelSelection, doc, stream, opts.Alt, baseURL, sessionIDs)
-	if errReq != nil {
-		return nil, upstreamModel, nil, errReq
+	finalize := helps.NewPayloadFinalizerWithSourceModels(e.cfg, e.Identifier(), st.tieredModel, "antigravity", "request", prepared.originalTranslated, req, opts, requestedModel, st.baseModel)
+	ctx = helps.WithPayloadFinalizer(ctx, finalize)
+	reqCtx := withAntigravityRequestOptions(ctx, opts, req)
+	selection.AntigravityModelSelection = cliproxyauth.SelectAntigravityModel(ctx, auth, st.tieredModel, "", e.cfg)
+	sessionID := helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata)
+	built, errBuild := e.buildRequestForModelDocRouted(reqCtx, auth, prepared.token, selection.AntigravityModelSelection, ojson.NewDoc(st.docSnapshot), stream, opts.Alt, baseURL, captureUnfinalizedBase, sessionID)
+	if errBuild != nil {
+		return ctx, reqCtx, built, selection, errBuild
 	}
-	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
-
-	httpResp, errDo := helps.WithAntigravityHTTPClientTrace(httpClient, auth, traceOp).Do(httpReq)
-	if errDo != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
-		return nil, upstreamModel, requestPayload, errDo
-	}
-
-	if httpResp.StatusCode == http.StatusTooManyRequests && hasTieredFallback && upstreamModel == baseModel {
-		first429Body, _ := io.ReadAll(io.LimitReader(httpResp.Body, 64<<10))
-		_ = httpResp.Body.Close()
-		effectiveTTL := antigravityEffectiveTieredFallbackTTL(prepared.tieredCooldownTTL, first429Body, httpResp.Header)
-		log.Warnf("antigravity executor: auth %s %s model %s returned 429, falling back immediately to tiered model %s (ttl=%s)", auth.ID, traceOp, baseModel, tieredModel, effectiveTTL)
-		if errTarget := cliproxyauth.CheckAntigravityTargetModel(ctx, auth, tieredModel, time.Now(), antigravityShouldBypassShortCooldown(ctx, e.cfg)); errTarget != nil {
-			return nil, upstreamModel, requestPayload, cliproxyauth.RejectAntigravityTarget(errTarget)
-		}
-		finalize := helps.NewPayloadFinalizerWithSourceModels(e.cfg, e.Identifier(), tieredModel, "antigravity", "request", prepared.originalTranslated, req, opts, baseModel)
-		ctx = helps.WithPayloadFinalizer(ctx, finalize)
-		httpReq, requestPayload, errReq = e.buildRequestDoc(ctx, auth, prepared.token, tieredModel, ojson.NewDoc(fallbackDocBytes), stream, opts.Alt, baseURL, sessionIDs)
-		if errReq != nil {
-			return nil, upstreamModel, requestPayload, errReq
-		}
-		upstreamModel = tieredModel
-		cliproxyexecutor.SetUpstreamAttemptModel(ctx, upstreamModel)
-		reporter.SetAttemptModel(upstreamModel)
-		reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
-		httpResp, errDo = helps.WithAntigravityHTTPClientTrace(httpClient, auth, traceOp).Do(httpReq)
-		if errDo != nil {
-			helps.RecordAPIResponseError(ctx, e.cfg, errDo)
-			return nil, upstreamModel, requestPayload, errDo
-		}
-		if httpResp.StatusCode >= http.StatusOK && httpResp.StatusCode < http.StatusMultipleChoices {
-			antigravityRecordTieredFallback(ctx, auth, baseModel, tieredModel, effectiveTTL, time.Now())
-		}
-	} else if httpResp.StatusCode == http.StatusTooManyRequests && hasTieredFallback && upstreamModel == tieredModel {
-		antigravityClearTieredFallback(ctx, auth, baseModel)
-	}
-
-	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	return httpResp, upstreamModel, requestPayload, nil
+	st.switched = true
+	cliproxyexecutor.SetUpstreamAttemptModel(ctx, st.tieredModel)
+	reporter.SetAttemptModel(st.tieredModel)
+	return ctx, reqCtx, built, selection, nil
 }
