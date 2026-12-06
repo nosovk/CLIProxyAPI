@@ -272,11 +272,11 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 }
 
 // recordCanceledUpstreamCooldown keeps an upstream-confirmed cooldown or
-// terminal credential error (RetryAfter, 403 TOS_VIOLATION, or 401/400
-// invalid_grant) when the request context was canceled while the executor was
-// returning, for example because the downstream connection was closed in
-// response to the same upstream error. Plain client cancellations are not
-// recorded.
+// terminal credential or HTTP-confirmed transport error (RetryAfter, 403
+// TOS_VIOLATION, 401/400 invalid_grant, or a failed HTTP stream) when the request
+// context was canceled while the executor was returning, for example because
+// the downstream connection was closed in response to the same upstream error.
+// Plain client cancellations are not recorded.
 func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, opts cliproxyexecutor.Options, err error, ephemeral bool, executionSeq uint64) {
 	m.recordCanceledUpstreamCooldownWithStateOnly(ctx, auth, provider, resultModel, routeModel, opts, err, ephemeral, executionSeq, false)
 }

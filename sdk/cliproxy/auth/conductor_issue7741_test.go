@@ -9,6 +9,28 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
+func TestCanceledUpstreamTransportFailureRequiresHTTPStatus(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "no error"},
+		{name: "client cancellation", err: context.Canceled},
+		{name: "client deadline", err: context.DeadlineExceeded},
+		{name: "unconfirmed transport failure", err: &Error{Code: ErrorCodeTransientTransport, Message: "connection reset by peer"}},
+		{name: "upstream transport failure", err: &Error{Code: ErrorCodeTransientTransport, HTTPStatus: http.StatusBadGateway}, want: true},
+		{name: "unclassified HTTP failure", err: &Error{HTTPStatus: http.StatusBadGateway}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldRecordCanceledUpstreamError("issue7741", tc.err); got != tc.want {
+				t.Fatalf("shouldRecordCanceledUpstreamError() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestIssue7741WrapStreamResultClosesOnCancellationDuringUpstreamStall(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
