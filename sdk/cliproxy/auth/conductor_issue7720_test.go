@@ -129,9 +129,7 @@ func TestIssue7720_RefreshBootstrapRetryPreservesCooldownOnCancel(t *testing.T) 
 
 // issue7720MidStreamCancelExecutor returns a stream that emits a context.Canceled error
 // after the first payload chunk when ctx is canceled.
-type issue7720MidStreamCancelExecutor struct {
-	cancel context.CancelFunc
-}
+type issue7720MidStreamCancelExecutor struct{}
 
 func (*issue7720MidStreamCancelExecutor) Identifier() string { return "issue7720" }
 
@@ -139,13 +137,13 @@ func (*issue7720MidStreamCancelExecutor) Execute(context.Context, *Auth, cliprox
 	return cliproxyexecutor.Response{}, errors.New("not implemented")
 }
 
-func (e *issue7720MidStreamCancelExecutor) ExecuteStream(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+func (*issue7720MidStreamCancelExecutor) ExecuteStream(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 	chunks := make(chan cliproxyexecutor.StreamChunk, 3)
 	// Send a valid payload first so readStreamBootstrap succeeds and wrapStreamResult is entered
 	chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created"}`)}
-	// Cancel context after bootstrap succeeds, then emit a plain cancellation error mid-stream
+	// The test cancels only after receiving the first downstream payload.
 	go func() {
-		e.cancel()
+		<-ctx.Done()
 		chunks <- cliproxyexecutor.StreamChunk{Err: context.Canceled}
 		close(chunks)
 	}()
@@ -171,7 +169,7 @@ func TestIssue7720_MidStreamPlainCancelDoesNotRecordFailure(t *testing.T) {
 	auth := &Auth{ID: "issue7720-midstream-auth-" + uuid.NewString(), Provider: "issue7720", Status: StatusActive}
 	manager := NewManager(nil, nil, nil)
 	manager.SetRetryConfig(0, 0, 0)
-	manager.RegisterExecutor(&issue7720MidStreamCancelExecutor{cancel: cancel})
+	manager.RegisterExecutor(&issue7720MidStreamCancelExecutor{})
 	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
@@ -183,6 +181,15 @@ func TestIssue7720_MidStreamPlainCancelDoesNotRecordFailure(t *testing.T) {
 	if errStream != nil {
 		t.Fatalf("ExecuteStream() error = %v", errStream)
 	}
+	select {
+	case chunk, ok := <-streamResult.Chunks:
+		if !ok || len(chunk.Payload) == 0 || chunk.Err != nil {
+			t.Fatalf("first downstream chunk = %+v, open=%t; want payload before cancellation", chunk, ok)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first downstream payload")
+	}
+	cancel()
 	for range streamResult.Chunks {
 		// drain
 	}
@@ -203,9 +210,7 @@ func TestIssue7720_MidStreamPlainCancelDoesNotRecordFailure(t *testing.T) {
 
 // issue7720CanceledSuccessExecutor returns a stream that closes cleanly after
 // ctx is canceled, which triggers the Success:true recording path.
-type issue7720CanceledSuccessExecutor struct {
-	cancel context.CancelFunc
-}
+type issue7720CanceledSuccessExecutor struct{}
 
 func (*issue7720CanceledSuccessExecutor) Identifier() string { return "issue7720" }
 
@@ -213,13 +218,13 @@ func (*issue7720CanceledSuccessExecutor) Execute(context.Context, *Auth, cliprox
 	return cliproxyexecutor.Response{}, errors.New("not implemented")
 }
 
-func (e *issue7720CanceledSuccessExecutor) ExecuteStream(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+func (*issue7720CanceledSuccessExecutor) ExecuteStream(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 	chunks := make(chan cliproxyexecutor.StreamChunk, 2)
 	// Send a valid payload first so readStreamBootstrap succeeds and wrapStreamResult is entered
 	chunks <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"type":"response.created"}`)}
-	// Cancel context after bootstrap succeeds, then close channel cleanly mid-stream
+	// The test cancels only after receiving the first downstream payload.
 	go func() {
-		e.cancel()
+		<-ctx.Done()
 		close(chunks)
 	}()
 	return &cliproxyexecutor.StreamResult{Chunks: chunks}, nil
@@ -244,7 +249,7 @@ func TestIssue7720_CanceledStreamDoesNotRecordSuccess(t *testing.T) {
 	auth := &Auth{ID: "issue7720-canceled-auth-" + uuid.NewString(), Provider: "issue7720", Status: StatusActive}
 	manager := NewManager(nil, nil, nil)
 	manager.SetRetryConfig(0, 0, 0)
-	manager.RegisterExecutor(&issue7720CanceledSuccessExecutor{cancel: cancel})
+	manager.RegisterExecutor(&issue7720CanceledSuccessExecutor{})
 	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
 	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
@@ -256,6 +261,15 @@ func TestIssue7720_CanceledStreamDoesNotRecordSuccess(t *testing.T) {
 	if errStream != nil {
 		t.Fatalf("ExecuteStream() error = %v", errStream)
 	}
+	select {
+	case chunk, ok := <-streamResult.Chunks:
+		if !ok || len(chunk.Payload) == 0 || chunk.Err != nil {
+			t.Fatalf("first downstream chunk = %+v, open=%t; want payload before cancellation", chunk, ok)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first downstream payload")
+	}
+	cancel()
 	for range streamResult.Chunks {
 		// drain
 	}
