@@ -1088,18 +1088,25 @@ func homeLCPRouteGrant(auth *Auth) string {
 // A default LCP namespace starts without a route. Once Home returns a
 // credential, only that verified provider/credential may use the session.
 func (c *homeSessionAliasCache) claimLCPRoute(key, provider, authID, grant string, ttl time.Duration, now time.Time) (uint64, bool) {
+	return c.claimLCPRouteWithCrossAccount(key, provider, authID, grant, false, ttl, now)
+}
+
+func (c *homeSessionAliasCache) claimLCPRouteWithCrossAccount(key, provider, authID, grant string, crossAccount bool, ttl time.Duration, now time.Time) (uint64, bool) {
 	if key == "" || provider == "" || !isRealHomeBoundAuthID(authID) {
 		return 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ensureInitializedLocked()
-	if current, ok := c.groupLocked(key, now); ok && (current.provider != provider || current.authID != authID || current.lcpRouteGrant != grant) {
-		return 0, false
+	if current, ok := c.groupLocked(key, now); ok {
+		if current.provider != provider || current.authID != authID || current.lcpRouteGrant != grant {
+			return 0, false
+		}
+		crossAccount = crossAccount || current.crossAccount
 	}
 	c.routeSeq++
 	version := c.routeSeq
-	c.setGroupLocked(homeSessionAliasEntry{canonical: key, canonicalVerified: true, authID: authID, provider: provider, lcpRouteGrant: grant, lcpRouteVersion: version, expiresAt: now.Add(ttl)})
+	c.setGroupLocked(homeSessionAliasEntry{canonical: key, canonicalVerified: true, authID: authID, provider: provider, crossAccount: crossAccount, lcpRouteGrant: grant, lcpRouteVersion: version, expiresAt: now.Add(ttl)})
 	c.enforceLimitLocked(homeSessionAliasSoftLimit)
 	return version, true
 }
