@@ -1413,3 +1413,175 @@ func TestHomeLCPSessionRejectsLocallyExcludedCredentialFromLegacyDispatcher(t *t
 		t.Fatalf("turn 3 err = %#v, want preserved model_cooldown error", err3)
 	}
 }
+
+func TestHomeLCPSessionFailsOverTransientlyWhenConcurrentRequestFencesUnbind(t *testing.T) {
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnAny,
+	})
+	defer selector.Stop()
+	manager := NewManager(nil, selector, nil)
+	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+	dispatcher := &homeLCPFailoverDispatcher{
+		provider: "codex",
+		model:    "gpt-6.2-sol",
+		pool:     []string{"cred-a", "cred-b"},
+		cooling:  map[string]bool{},
+	}
+	manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
+
+	var mu sync.Mutex
+	var executed []string
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	secondSucceeded := make(chan struct{})
+	attempt := 0
+
+	manager.RegisterExecutor(&homeCaptureExecutor{
+		schedulerTestExecutor: schedulerTestExecutor{provider: "codex"},
+		onExecute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			mu.Lock()
+			executed = append(executed, auth.ID)
+			attempt++
+			cur := attempt
+			mu.Unlock()
+
+			// Call 1 seeds the LCP binding on cred-a.
+			if cur == 1 {
+				return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+			}
+			// Call 2 (reqA attempt 1 on cred-a) pauses until reqB advances the LCP generation,
+			// then fails with 502 so UnbindSessionBefore is fenced off by reqB.
+			if cur == 2 && auth.ID == "cred-a" {
+				close(firstEntered)
+				<-releaseFirst
+				return cliproxyexecutor.Response{}, homeLCPFailover502Err{}
+			}
+			// Call 3 (reqB on cred-a) succeeds and advances lastAccessNumber.
+			if cur == 3 && auth.ID == "cred-a" {
+				defer close(secondSucceeded)
+				return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+			}
+			return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+		},
+	})
+
+	payload := []byte(`{"messages":[{"role":"system","content":"shared smm system prompt"},{"role":"user","content":"check image"}]}`)
+	send := func() error {
+		_, errExec := manager.Execute(t.Context(), []string{"home"}, cliproxyexecutor.Request{
+			Model:   "gpt-6.2-sol",
+			Payload: payload,
+		}, cliproxyexecutor.Options{
+			SourceFormat: sdktranslator.FormatOpenAI,
+			Headers:      http.Header{"Authorization": {"Bearer caller-smm"}},
+		})
+		return errExec
+	}
+
+	// Seed the LCP binding on cred-a.
+	if errSeed := send(); errSeed != nil {
+		t.Fatalf("seed request failed: %v", errSeed)
+	}
+
+	// Start reqA (will fail on cred-a after reqB bumps LCP access generation).
+	errACh := make(chan error, 1)
+	go func() {
+		errACh <- send()
+	}()
+	<-firstEntered
+
+	// Run reqB concurrently on the same prefix; it succeeds on cred-a and bumps LCP generation.
+	if errB := send(); errB != nil {
+		t.Fatalf("concurrent reqB failed: %v", errB)
+	}
+	<-secondSucceeded
+	close(releaseFirst)
+
+	// reqA's UnbindSessionBefore is fenced off, yet attempt 2 must transiently fail over
+	// to cred-b instead of failing with 503 session_auth_unavailable.
+	if errA := <-errACh; errA != nil {
+		t.Fatalf("reqA failed instead of failing over to cred-b: %v", errA)
+	}
+	mu.Lock()
+	gotExecuted := slices.Clone(executed)
+	mu.Unlock()
+	if !slices.Contains(gotExecuted, "cred-b") {
+		t.Fatalf("reqA did not fail over to cred-b: executed=%v", gotExecuted)
+	}
+}
+
+func TestHomeLCPSessionRebindQuotaTransient502FailsOverAndPreservesPin(t *testing.T) {
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &RoundRobinSelector{},
+		RebindOn: SessionAffinityRebindOnQuota,
+	})
+	defer selector.Stop()
+	manager := NewManager(nil, selector, nil)
+	manager.SetConfig(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
+	dispatcher := &homeLCPFailoverDispatcher{
+		provider: "codex",
+		model:    "gpt-6.2-sol",
+		pool:     []string{"cred-a", "cred-b"},
+		cooling:  map[string]bool{},
+	}
+	manager.PublishHomeDispatch(dispatcher, executionregistry.New(), 1)
+
+	var mu sync.Mutex
+	fail502OnA := false
+	var executed []string
+	manager.RegisterExecutor(&homeCaptureExecutor{
+		schedulerTestExecutor: schedulerTestExecutor{provider: "codex"},
+		onExecute: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+			mu.Lock()
+			shouldFail := fail502OnA && auth.ID == "cred-a"
+			executed = append(executed, auth.ID)
+			mu.Unlock()
+			if shouldFail {
+				return cliproxyexecutor.Response{}, homeLCPFailover502Err{}
+			}
+			return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+		},
+	})
+
+	turn := func(n int) error {
+		_, errExec := manager.Execute(t.Context(), []string{"home"}, cliproxyexecutor.Request{
+			Model:   "gpt-6.2-sol",
+			Payload: buildClaudeTurnPayload(n),
+		}, cliproxyexecutor.Options{
+			SourceFormat: sdktranslator.FormatClaude,
+			Headers:      http.Header{"Authorization": {"Bearer caller-quota-502"}},
+		})
+		return errExec
+	}
+
+	for n := 1; n <= 2; n++ {
+		if errTurn := turn(n); errTurn != nil {
+			t.Fatalf("turn %d failed: %v", n, errTurn)
+		}
+	}
+
+	// Under rebind-on=quota, a 502 on cred-a preserves the LCP binding to cred-a
+	// while still failing over this request transiently to cred-b.
+	mu.Lock()
+	fail502OnA = true
+	mu.Unlock()
+	if err3 := turn(3); err3 != nil {
+		t.Fatalf("turn 3 transient 502 failover failed: %v", err3)
+	}
+	mu.Lock()
+	gotLast3 := executed[len(executed)-1]
+	fail502OnA = false
+	mu.Unlock()
+	if gotLast3 != "cred-b" {
+		t.Fatalf("turn 3 settled on %q, want cred-b", gotLast3)
+	}
+
+	// Next turn still pins back to cred-a.
+	start4 := len(dispatcher.pinned)
+	if err4 := turn(4); err4 != nil {
+		t.Fatalf("turn 4 failed: %v", err4)
+	}
+	if len(dispatcher.pinned[start4:]) == 0 || dispatcher.pinned[start4] != "cred-a" {
+		t.Fatalf("turn 4 pins = %v, want preserved cred-a", dispatcher.pinned[start4:])
+	}
+}

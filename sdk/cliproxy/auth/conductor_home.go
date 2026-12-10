@@ -1259,6 +1259,9 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 				return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route does not match its bound credential", HTTPStatus: http.StatusServiceUnavailable}
 			}
 			expectedAffinityProvider, sessionRes.matchedLCPAuthID = route.provider, route.authID
+			if route.crossAccount {
+				sessionRes.crossAccount = true
+			}
 			expectedRouteGrant, expectedRouteVersion, verifiedRoute = route.lcpRouteGrant, route.lcpRouteVersion, true
 		} else if isRealHomeBoundAuthID(sessionRes.matchedLCPAuthID) {
 			pending.End()
@@ -1281,6 +1284,7 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 	implicitLCPPin := false
 	implicitLCPBoundSessionID := ""
 	implicitLCPBoundKey := ""
+	transientFailoverWithoutRebind := false
 	if lcpID != "" && isRealHomeBoundAuthID(sessionRes.matchedLCPAuthID) {
 		if pinnedAuthID != "" && pinnedAuthID != sessionRes.matchedLCPAuthID {
 			pending.End()
@@ -1288,15 +1292,24 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		}
 		if pinnedAuthID == "" && !isAntigravityKeepalive {
 			if _, excluded := excludedAuthIDs[sessionRes.matchedLCPAuthID]; excluded {
-				allowDerivedBypass := isDerivedLCPChild &&
-					!(sessionRes.crossAccount && expectedAffinityProvider == "antigravity") &&
+				crossAccountAntigravity := (sessionRes.crossAccount || isCrossAccountFailoverMetadata(opts.Metadata)) &&
+					expectedAffinityProvider == "antigravity"
+				canFailover := !crossAccountAntigravity &&
 					(affinitySelector == nil || !affinitySelector.rebindNeverForModel(selectionModel))
+				allowDerivedBypass := canFailover && isDerivedLCPChild
 				if allowDerivedBypass && defaultLCP && routeKey != "" {
 					if childRoute, hasChildRoute := m.homeSessionAliases.peekEntry(time.Now(), routeKey); hasChildRoute && childRoute.authID == sessionRes.matchedLCPAuthID {
 						allowDerivedBypass = false
 					}
 				}
-				if allowDerivedBypass {
+				if allowDerivedBypass || canFailover {
+					// When the session route is still owned by matchedLCPAuthID (for example,
+					// a concurrent request fenced off UnbindSessionBefore, a stream/transport
+					// error skipped cooldown, or rebind-on: quota preserved the binding), fail
+					// over this request transiently without clobbering the live LCP binding.
+					if !allowDerivedBypass {
+						transientFailoverWithoutRebind = true
+					}
 					sessionRes.previousLCPAuthID = sessionRes.matchedLCPAuthID
 					sessionRes.matchedLCPAuthID = ""
 					if defaultLCP {
@@ -1399,7 +1412,6 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 	}
 	var initialPinnedErr error
 	var locallyExcludedAuthID string
-	transientFailoverWithoutRebind := false
 	preferInitialCooldownErr := func(fallback error) error {
 		if isSchedulerRejectError(fallback) {
 			return fallback
@@ -1413,7 +1425,7 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		if !implicitLCPPin || pinnedAuthID == "" {
 			return false
 		}
-		if sessionRes.crossAccount && expectedAffinityProvider == "antigravity" {
+		if (sessionRes.crossAccount || isCrossAccountFailoverMetadata(opts.Metadata)) && expectedAffinityProvider == "antigravity" {
 			return false
 		}
 		if !isHomeImplicitLCPPinUnavailableError(dispatchErr) {
@@ -1442,17 +1454,16 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 					accessGen, _ := opts.Metadata[cliproxyexecutor.LCPAccessGenerationMetadataKey].(uint64)
 					affinitySelector.matcher.UnbindSessionBefore(namespace, implicitLCPBoundSessionID, failedAuthID, accessGen)
 					if latest, okLatest := affinitySelector.matcher.PeekLatestSessionBindingInNamespace(namespace, implicitLCPBoundSessionID); okLatest && latest.AuthID == failedAuthID {
-						return false
-					}
-					if defaultLCP && implicitLCPBoundKey != "" {
+						transientFailoverWithoutRebind = true
+					} else if defaultLCP && implicitLCPBoundKey != "" {
 						if _, conflicted := m.homeSessionAliases.releaseLCPRoute(implicitLCPBoundKey, failedAuthID, expectedRouteGrant, expectedRouteVersion, time.Now()); conflicted {
-							return false
+							transientFailoverWithoutRebind = true
 						}
 					}
 				}
 			} else if defaultLCP && implicitLCPBoundKey != "" {
 				if _, conflicted := m.homeSessionAliases.releaseLCPRoute(implicitLCPBoundKey, failedAuthID, expectedRouteGrant, expectedRouteVersion, time.Now()); conflicted {
-					return false
+					transientFailoverWithoutRebind = true
 				}
 			}
 		} else if !persistentRebind {
@@ -1742,6 +1753,14 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			return nil, errEnd
 		}
 	}
+	crossAccount := sessionRes.crossAccount || isCrossAccountFailoverMetadata(opts.Metadata)
+	priorLCPAuthID := sessionRes.matchedLCPAuthID
+	if priorLCPAuthID == "" {
+		priorLCPAuthID = sessionRes.previousLCPAuthID
+	}
+	if !crossAccount && priorLCPAuthID != "" && priorLCPAuthID != "home-pending" && strings.TrimSpace(auth.ID) != priorLCPAuthID {
+		crossAccount = true
+	}
 	var claimedRouteVersion uint64
 	var claimedRouteGrant string
 	if defaultLCP && !transientFailoverWithoutRebind {
@@ -1751,7 +1770,7 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 			selection.End("home_lcp_route_conflict")
 			return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route changed during dispatch", HTTPStatus: http.StatusServiceUnavailable}
 		}
-		version, claimed := m.homeSessionAliases.claimLCPRoute(routeKey, canonicalLCPProvider(logicalProvider), strings.TrimSpace(auth.ID), grant, homeSessionAliasTTL(cfg), time.Now())
+		version, claimed := m.homeSessionAliases.claimLCPRouteWithCrossAccount(routeKey, canonicalLCPProvider(logicalProvider), strings.TrimSpace(auth.ID), grant, crossAccount, homeSessionAliasTTL(cfg), time.Now())
 		if !claimed {
 			selection.End("home_lcp_route_conflict")
 			return nil, &Error{Code: "session_auth_unavailable", Message: "Home session route changed during dispatch", HTTPStatus: http.StatusServiceUnavailable}
@@ -1774,14 +1793,6 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		selection.isLCPFork, _ = opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
 		selection.isLCPCompaction, _ = opts.Metadata[cliproxyexecutor.IsCompactionMetadataKey].(bool)
 		selection.lcpNodeKind = sessionMetadataString(opts.Metadata, cliproxyexecutor.NodeKindMetadataKey)
-	}
-	crossAccount := sessionRes.crossAccount || isCrossAccountFailoverMetadata(opts.Metadata)
-	priorLCPAuthID := sessionRes.matchedLCPAuthID
-	if priorLCPAuthID == "" {
-		priorLCPAuthID = sessionRes.previousLCPAuthID
-	}
-	if !crossAccount && priorLCPAuthID != "" && priorLCPAuthID != "home-pending" && strings.TrimSpace(auth.ID) != priorLCPAuthID {
-		crossAccount = true
 	}
 	if crossAccount {
 		selection.crossAccount = true
