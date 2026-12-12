@@ -907,6 +907,12 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 					continue
 				}
 			}
+			if queued, errWait := m.waitHomeAdmission(ctx, continuitySession, retryModel, opts, errStream, attempt, homeRetryLimit, maxWait); errWait != nil {
+				return nil, errWait
+			} else if queued {
+				attempt++
+				continue
+			}
 		}
 		if isSchedulerRejectError(errStream) {
 			if lastErr == nil && preferredUpstreamErr == nil {
