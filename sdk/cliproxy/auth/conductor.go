@@ -289,7 +289,8 @@ type Manager struct {
 	pluginScheduler     PluginScheduler
 	homePluginExecutors HomePluginExecutorResolver
 	// continuityClock overrides time.Now and timer waiting in unit tests.
-	continuityClock continuityClock
+	continuityClock    continuityClock
+	homeAdmissionSlots chan struct{}
 	// beforeApplyRegistryProjectionsHook lets tests deterministically interleave
 	// registry updates or credential replacement right before projection commit.
 	beforeApplyRegistryProjectionsHook func(authID string, regEpoch uint64, retry int)
@@ -378,6 +379,7 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		}
 	}
 	manager := &Manager{
+		homeAdmissionSlots:    make(chan struct{}, 8),
 		inFlightTracker:       newInFlightTracker(),
 		store:                 store,
 		startedAt:             startedAt,

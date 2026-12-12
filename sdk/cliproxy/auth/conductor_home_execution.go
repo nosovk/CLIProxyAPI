@@ -79,6 +79,12 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 					continue
 				}
 			}
+			if queued, errWait := m.waitHomeAdmission(ctx, continuitySession, retryModel, opts, errExecute, attempt, homeRetryLimit, maxWait); errWait != nil {
+				return cliproxyexecutor.Response{}, errWait
+			} else if queued {
+				attempt++
+				continue
+			}
 		}
 		if !countTokens && (continuitySession.terminated || continuitySession.budgetExhausted) {
 			continuitySession.terminalErr = errExecute

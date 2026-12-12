@@ -179,6 +179,7 @@ type continuitySession struct {
 	waitedLastGate        bool
 	immediateReadyRetries int
 	priorAttemptSeen      bool
+	homeAdmissionWaited   bool
 	codexAttemptsUsed     int
 	streamProviderMu      sync.Mutex
 	lastStreamProvider    string
