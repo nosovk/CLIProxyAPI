@@ -188,8 +188,9 @@ func TestErrorLogStreamingMatchesBufferedFormatAndEdgeCases(t *testing.T) {
 		reqPayload := bytes.Repeat([]byte("Q"), int(maxErrorOnlyCapturedRequestBodyBytes)+(128<<10))
 		upstreamPayload := bytes.Repeat([]byte("U"), 64<<10)
 		ts := time.Date(2026, 12, 21, 5, 37, 14, 0, time.UTC)
+		// One header only: the text log writes headers in map order, so two would
+		// make this byte-for-byte comparison fail at random.
 		headers := map[string][]string{
-			"Content-Type":  {"application/json"},
 			"Authorization": {"Bearer super-secret-client-token"},
 		}
 		respHeaders := map[string][]string{"Content-Type": {"application/json"}}
