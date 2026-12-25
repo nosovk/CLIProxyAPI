@@ -44,4 +44,5 @@ fi
   fi
   echo
   echo 'Merging deploys via doco-cd. Review before merging; this workflow never merges the PR.'
+  echo 'Merge only after the previous worker rollout has fully drained: this one returns to the enrollment pair used before it.'
 } > "$BODY_FILE"

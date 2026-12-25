@@ -383,38 +383,54 @@ EOF
   fi
 }
 
-test_image_bump_and_noop() {
-  local text=$'services:\n  proxy:\n    image: ghcr.io/nosovk/cli-proxy-api:1234567\n'
-  printf '%s' "$text" > "$REPO_DIR/docker-compose.yml"
+# compose_fixture <image tag> <enrollment pair>
+compose_fixture() {
+  printf '%s\n' \
+    'services:' '  proxy:' "    image: ghcr.io/nosovk/cli-proxy-api:$1" \
+    'secrets:' '  home_jwt_1:' "    name: ai_proxy_home_jwt_$2_1" \
+    '  home_jwt_2:' "    name: ai_proxy_home_jwt_$2_2" \
+    'volumes:' '  api-certs:' "    name: 'ai-proxy_api-certs-$2-{{.Task.Slot}}'"
+}
+
+test_image_bump_switches_enrollment_pair_and_noop() {
   export NEW_TAG=abcdef1
-  run_script bump-image.sh
-  local expected=${text/1234567/abcdef1}
-  diff -u <(printf '%s' "$expected") "$REPO_DIR/docker-compose.yml"
-  local out
-  out=$(cat "$OUTPUT_FILE")
-  assert_contains "$out" "old_tag=1234567"
-  assert_contains "$out" "changed=true"
+  local from to out
+  # A tag-named generation is the state before the pairs were introduced.
+  for from in a b 1234567; do
+    to=a
+    if [[ $from == a ]]; then to=b; fi
+    compose_fixture 1234567 "$from" > "$REPO_DIR/docker-compose.yml"
+    : > "$OUTPUT_FILE"
+    run_script bump-image.sh
+    diff -u <(compose_fixture abcdef1 "$to") "$REPO_DIR/docker-compose.yml"
+    out=$(cat "$OUTPUT_FILE")
+    assert_contains "$out" "old_tag=1234567"
+    assert_contains "$out" "changed=true"
+  done
 
   : > "$OUTPUT_FILE"
   run_script bump-image.sh
+  diff -u <(compose_fixture abcdef1 a) "$REPO_DIR/docker-compose.yml"
   out=$(cat "$OUTPUT_FILE")
   assert_contains "$out" "old_tag=abcdef1"
   assert_contains "$out" "changed=false"
 }
 
-test_missing_or_ambiguous_image_fails_closed() {
-  local line='    image: ghcr.io/nosovk/cli-proxy-api:1234567'
+test_config_drift_fails_closed() {
   export NEW_TAG=abcdef1
-  local text
-  for text in $'services: {}\n' "${line}"$'\n'"${line}"$'\n'; do
-    printf '%s' "$text" > "$REPO_DIR/docker-compose.yml"
+  local good text
+  good=$(compose_fixture 1234567 a)
+  local image='    image: ghcr.io/nosovk/cli-proxy-api:1234567'
+  for text in 'services: {}' "$good"$'\n'"$image" "$image" \
+    "${good/jwt_a_2/jwt_b_2}" "${good/certs-a-/certs-b-}" "${good/ai_proxy_home_jwt_a_2/other}"; do
+    printf '%s\n' "$text" > "$REPO_DIR/docker-compose.yml"
     if run_script bump-image.sh >/dev/null 2>&1; then
       echo "expected bump-image.sh to fail closed for: $text" >&2
       return 1
     fi
-    diff -u <(printf '%s' "$text") "$REPO_DIR/docker-compose.yml"
+    diff -u <(printf '%s\n' "$text") "$REPO_DIR/docker-compose.yml"
   done
-  printf '    image: ghcr.io/nosovk/cli-proxy-api:1234567\n' > "$REPO_DIR/docker-compose.yml"
+  printf '%s\n' "$good" > "$REPO_DIR/docker-compose.yml"
   export NEW_TAG=not-a-sha
   if run_script bump-image.sh >/dev/null 2>&1; then
     echo "expected invalid NEW_TAG to fail closed" >&2
@@ -600,8 +616,8 @@ TESTS=(
   test_nonretryable_failures
   test_successful_test_suite_is_not_retried
   test_missing_invariant_test_fails_closed
-  test_image_bump_and_noop
-  test_missing_or_ambiguous_image_fails_closed
+  test_image_bump_switches_enrollment_pair_and_noop
+  test_config_drift_fails_closed
   test_changelog_uses_recorded_base_and_limits_long_history
   test_conflict_report_survives_missing_label_permission
   test_deploy_proposal_pushes_and_never_merges
