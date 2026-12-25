@@ -135,7 +135,8 @@ and remain preserved on `backup/standalone-fork-635ac08-2026-11-16`:
   - `conflicts.sh`: update conflict reports; close them only after tests and
     push.
   - `bump-image.sh`: replace exactly one pinned image tag in
-    `docker-compose.yml` or fail closed without changing it.
+    `docker-compose.yml` and switch the workers to the other Home enrollment
+    pair (`a` or `b`), or fail closed without changing the file.
   - `changelog.sh`: describe the tested SHA and recorded base; use
     `git log -60`, avoiding SIGPIPE under `pipefail` on long upstream histories.
   - `propose-deploy.sh`: lease-protected update of the dedicated proposal
